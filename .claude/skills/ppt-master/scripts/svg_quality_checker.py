@@ -18,7 +18,7 @@ import html
 import math
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Tuple
+from typing import List, Dict, Optional, Tuple
 from collections import Counter, defaultdict
 from xml.etree import ElementTree as ET
 
@@ -594,6 +594,58 @@ GEOM_BG_COVERAGE = 0.85     # rect/image covering >= this of the canvas = backgr
 GEOM_MARGIN_RATIO = 0.05    # assumed content margin for wrap-budget checks
 GEOM_MIN_OVERLAP = 4.0      # px; ignore hairline intersections
 
+# --- Readable-body gate (WeDraw) ---
+# A deck can clear every per-value check and still ship a step too small: the
+# Executor writes body copy into a smaller declared slot (annotation /
+# footnote), so each size is "legal" while the text the audience actually reads
+# sits below the confirmed body. The gate needs no new threshold of its own --
+# spec_lock already locks `body`; it only has to find the size the deck leans
+# on. Both helpers are pure so they stay testable without the vendored walk.
+PT_PER_PX = 0.75           # export conversion; the only place pt appears here
+CHROME_BAND_RATIO = 0.07   # top / bottom of canvas: running head, footer, page number
+READING_MIN_RUNS = 10      # a deck-wide verdict needs more evidence than a cover page
+
+
+def reading_band_sizes(runs: List[Tuple[float, float]],
+                       canvas_height: float) -> Dict[float, int]:
+    """Tally font sizes of text outside the running-head / footer bands.
+
+    `runs` is (font_size_px, top_y_px) per text line. Page numbers, running
+    heads and footers are legitimately small, so the top and bottom
+    CHROME_BAND_RATIO of the canvas is left out; what remains is reading text.
+    """
+    band = canvas_height * CHROME_BAND_RATIO
+    tally: Dict[float, int] = {}
+    for size, top in runs:
+        if size <= 0 or top < band or top > canvas_height - band:
+            continue
+        tally[size] = tally.get(size, 0) + 1
+    return tally
+
+
+def effective_body_issue(tally: Dict[float, int],
+                         locked_body_px: Optional[float]
+                         ) -> Optional[Dict[str, float]]:
+    """Report the deck's most-used reading size when it undercuts the lock.
+
+    Returns None when the deck honours its own `body` lock, when there is no
+    lock to honour, or when the undersized run count is too thin to call
+    (READING_MIN_RUNS) -- a cover page carries two small labels and that is not
+    a deck. A tie goes to the larger size, so a deck that uses body and
+    annotation equally is not failed.
+    """
+    if not tally or not locked_body_px or locked_body_px <= 0:
+        return None
+    effective = max(tally.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    if effective >= locked_body_px or tally[effective] < READING_MIN_RUNS:
+        return None
+    return {
+        'effective_px': effective,
+        'count': tally[effective],
+        'locked_px': float(locked_body_px),
+        'body_count': tally.get(float(locked_body_px), 0),
+    }
+
 _GEOM_CJK_EXTRA = set('—…「」『』《》〈〉【】〔〕')
 _GEOM_TRANSLATE_RE = re.compile(
     r'^\s*translate\(\s*(-?[\d.]+)(?:[\s,]+(-?[\d.]+))?\s*\)\s*$'
@@ -873,6 +925,12 @@ class SVGQualityChecker:
         self._illustration_issues: List[Tuple[str, str, str]] = []
         self._pptx_structure_issues: List[Tuple[str, str]] = []
         self._aggregate_counts_applied = False
+        # Readable-body gate (WeDraw): deck-wide tally of reading-text sizes,
+        # the confirmed body it must clear, and the one verdict it produces.
+        self._reading_tally: Dict[float, int] = {}
+        self._locked_body_px: Optional[float] = None
+        self._reading_size_issues: List[Tuple[str, str]] = []
+        self._reading_gate_applied = False
 
     def check_file(self, svg_file: str, expected_format: str = None) -> Dict:
         """
@@ -2479,6 +2537,7 @@ class SVGQualityChecker:
             groups.append((id(child), label, boxes, blocks))
 
         body_px = self._geom_body_px(svg_path)
+        self._tally_reading_sizes(groups, vb_h, body_px)
         margin = vb_w * GEOM_MARGIN_RATIO
 
         for key, label, _boxes, blocks in groups:
@@ -2488,6 +2547,40 @@ class SVGQualityChecker:
                 if body_px:
                     self._geom_b_checks(block, label, key, groups, vb_w,
                                         margin, body_px, result)
+
+    def _tally_reading_sizes(self, groups, vb_h: float, body_px) -> None:
+        """Feed this page's reading text into the deck-wide readable-body gate."""
+        if body_px:
+            self._locked_body_px = float(body_px)
+        runs: List[Tuple[float, float]] = []
+        for _gid, _label, _boxes, blocks in groups:
+            for block in blocks:
+                for line in block['lines']:
+                    runs.append((block['font_size'], line['top']))
+        for size, count in reading_band_sizes(runs, vb_h).items():
+            self._reading_tally[size] = self._reading_tally.get(size, 0) + count
+
+    def _finalize_reading_size_gate(self) -> None:
+        """Decide the deck-wide readable-body verdict once, and say it."""
+        if self._reading_gate_applied:
+            return
+        self._reading_gate_applied = True
+        issue = effective_body_issue(self._reading_tally, self._locked_body_px)
+        if issue is None:
+            return
+        msg = (
+            f"readable body: the deck's most-used reading size is "
+            f"{issue['effective_px']:.0f}px "
+            f"({issue['effective_px'] * PT_PER_PX:.1f}pt) in "
+            f"{int(issue['count'])} place(s), below the confirmed body "
+            f"{issue['locked_px']:.0f}px "
+            f"({issue['locked_px'] * PT_PER_PX:.1f}pt), used in only "
+            f"{int(issue['body_count'])} place(s). Body copy belongs in the "
+            f"body slot, not in annotation / footnote. Running-head and footer "
+            f"bands (top / bottom {CHROME_BAND_RATIO:.0%}) are excluded."
+        )
+        self._reading_size_issues.append(('error', msg))
+        print(f"\n[ERROR] {msg}")
 
     def _geom_a_checks(self, block, label, own_key, groups, vb_w, vb_h,
                        result):
@@ -3010,6 +3103,11 @@ class SVGQualityChecker:
             return []
 
         partial = bool(pages) and dir_path.is_dir()
+        # The readable-body gate judges the deck, so it needs the deck: a
+        # partial (--pages) or single-file read cannot supply one. Marking the
+        # gate settled here leaves it silent instead of ruling on a fragment.
+        if partial or not dir_path.is_dir():
+            self._reading_gate_applied = True
         if partial:
             svg_files = _filter_svg_pages(svg_files, pages)
             if not svg_files:
@@ -4260,8 +4358,10 @@ class SVGQualityChecker:
         """
         errors = 0
         warnings = 0
+        self._finalize_reading_size_gate()
         for bucket in (self._template_issues, self._animation_issues,
-                       self._illustration_issues, self._pptx_structure_issues):
+                       self._illustration_issues, self._pptx_structure_issues,
+                       self._reading_size_issues):
             for item in bucket:
                 if item[0] == 'error':
                     errors += 1
@@ -4409,6 +4509,12 @@ class SVGQualityChecker:
         if self._aggregate_counts_applied:
             return
         self._aggregate_counts_applied = True
+
+        self._finalize_reading_size_gate()
+        reading_errors = [item for item in self._reading_size_issues if item[0] == 'error']
+        self.summary['errors'] += len(reading_errors)
+        for severity, _msg in self._reading_size_issues:
+            self.issue_types[f'reading_size_{severity}'] += 1
 
         animation_errors = [item for item in self._animation_issues if item[0] == 'error']
         animation_warnings = [item for item in self._animation_issues if item[0] == 'warning']

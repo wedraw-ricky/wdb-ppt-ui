@@ -271,7 +271,9 @@ contract is machine-checkable — the planning stage (`plan_spec.py`, `outline.p
 
 A gate WeDraw added **inside** a vendored file is exempt as its own function, not
 as a licence over the file: `compare_source_counts` in `_conversion_profile.py`
-and `deck_level_counts` / `verdict_line` in `svg_quality_checker.py` are tested;
+and `deck_level_counts` / `verdict_line` / the readable-body gate
+(`reading_band_sizes` / `effective_body_issue`) in `svg_quality_checker.py` are
+tested;
 the vendored conversion and checking around them are not. Keep such a gate a pure
 function precisely so it can be tested without reaching into the vendored code.
 
